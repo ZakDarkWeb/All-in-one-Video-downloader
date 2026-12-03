@@ -836,6 +836,72 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean muxVideoAndAudioMp4(File videoFile, File audioFile, File outMp4) {
+        android.media.MediaMuxer muxer = null;
+        android.media.MediaExtractor videoExtractor = new android.media.MediaExtractor();
+        android.media.MediaExtractor audioExtractor = new android.media.MediaExtractor();
+        try {
+            videoExtractor.setDataSource(videoFile.getAbsolutePath());
+            audioExtractor.setDataSource(audioFile.getAbsolutePath());
+            muxer = new android.media.MediaMuxer(outMp4.getAbsolutePath(), android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+
+            int videoTrackIdx = -1;
+            for (int i = 0; i < videoExtractor.getTrackCount(); i++) {
+                android.media.MediaFormat fmt = videoExtractor.getTrackFormat(i);
+                String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    videoExtractor.selectTrack(i);
+                    videoTrackIdx = muxer.addTrack(fmt);
+                    break;
+                }
+            }
+            int audioTrackIdx = -1;
+            for (int i = 0; i < audioExtractor.getTrackCount(); i++) {
+                android.media.MediaFormat fmt = audioExtractor.getTrackFormat(i);
+                String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioExtractor.selectTrack(i);
+                    audioTrackIdx = muxer.addTrack(fmt);
+                    break;
+                }
+            }
+            if (videoTrackIdx < 0 || audioTrackIdx < 0) return false;
+
+            muxer.start();
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(1024 * 1024);
+            android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+
+            while (true) {
+                int size = videoExtractor.readSampleData(buf, 0);
+                if (size < 0) break;
+                info.offset = 0;
+                info.size = size;
+                info.presentationTimeUs = videoExtractor.getSampleTime();
+                info.flags = videoExtractor.getSampleFlags();
+                muxer.writeSampleData(videoTrackIdx, buf, info);
+                videoExtractor.advance();
+            }
+            while (true) {
+                int size = audioExtractor.readSampleData(buf, 0);
+                if (size < 0) break;
+                info.offset = 0;
+                info.size = size;
+                info.presentationTimeUs = audioExtractor.getSampleTime();
+                info.flags = audioExtractor.getSampleFlags();
+                muxer.writeSampleData(audioTrackIdx, buf, info);
+                audioExtractor.advance();
+            }
+            muxer.stop();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            try { videoExtractor.release(); } catch (Throwable ignored) {}
+            try { audioExtractor.release(); } catch (Throwable ignored) {}
+            try { if (muxer != null) muxer.release(); } catch (Throwable ignored) {}
+        }
+    }
+
     private boolean tryYouTubeNewPipeDownload(final String url, final String quality, final boolean audioOnly, final File workDir) {
         try {
             ensureNewPipeInitialized();
@@ -868,19 +934,9 @@ public class MainActivity extends AppCompatActivity {
                 if (!downloadUrlToFile(bestAudio.getContent(), rawAudio, 28f, 88f, "Downloading YouTube Audio...")) {
                     return false;
                 }
-                File mp3Out = new File(workDir, rawTitle + ".mp3");
-                try {
-                    notifyWebProgress(90f, -1, "Converting to MP3...");
-                    ensureNativeEngineInitialized();
-                    FFmpeg.getInstance().execute(new String[]{"-y", "-i", rawAudio.getAbsolutePath(), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", mp3Out.getAbsolutePath()});
-                    if (mp3Out.exists() && mp3Out.length() > 4096) {
-                        rawAudio.delete();
-                        return true;
-                    }
-                } catch (Throwable ignored) {}
-                // Fallback: keep M4A if MP3 conversion fails
-                File cleanM4a = new File(workDir, rawTitle + aExt);
-                return rawAudio.renameTo(cleanM4a) && cleanM4a.exists();
+                // Keep M4A (AAC audio plays natively on all Android players)
+                File cleanAudio = new File(workDir, rawTitle + aExt);
+                return rawAudio.renameTo(cleanAudio) && cleanAudio.exists();
             }
 
             // Video mode: check if 720p muxed MP4 is available when quality is 720, or use best videoOnly + audio
@@ -927,9 +983,7 @@ public class MainActivity extends AppCompatActivity {
                     if (downloadUrlToFile(bestAudio.getContent(), audPart, 76f, 90f, "Downloading Audio track...")) {
                         try {
                             notifyWebProgress(92f, -1, "Merging HD Video & Audio...");
-                            ensureNativeEngineInitialized();
-                            FFmpeg.getInstance().execute(new String[]{"-y", "-i", vidPart.getAbsolutePath(), "-i", audPart.getAbsolutePath(), "-c", "copy", merged.getAbsolutePath()});
-                            if (merged.exists() && merged.length() > 4096) {
+                            if (muxVideoAndAudioMp4(vidPart, audPart, merged) && merged.exists() && merged.length() > 4096) {
                                 vidPart.delete();
                                 audPart.delete();
                                 return true;
