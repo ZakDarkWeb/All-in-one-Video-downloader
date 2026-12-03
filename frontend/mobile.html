@@ -2007,10 +2007,8 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
     <!-- Desktop Navigation Tabs (Visible on >= 768px screens) -->
     <nav class="m-desktop-tabs">
       <button class="m-desk-tab active" id="deskTabSingle" type="button">⚡ Downloader</button>
-      <button class="m-desk-tab" id="deskTabBrowser" type="button">🌐 Mini Browser</button>
       <button class="m-desk-tab" id="deskTabBulk" type="button">📋 Bulk Queue</button>
       <button class="m-desk-tab" id="deskTabLib" type="button">📂 My Files</button>
-      <button class="m-desk-tab" id="deskTabStatus" type="button">🟢 Status Saver</button>
       <button class="m-desk-tab" id="deskTabAudio" type="button">🎵 Audio Studio</button>
       <button class="m-desk-tab" id="deskTabApps" type="button">🧩 Apps Hub</button>
     </nav>
@@ -2198,6 +2196,7 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
         <div class="m-meta-row">
           <span id="mProgSpeed">⚡ High Speed</span>
           <span id="mProgEta">ETA --</span>
+          <button id="mCancelDlBtn" type="button" style="background:rgba(239,68,68,0.16); border:1px solid rgba(239,68,68,0.35); color:#fca5a5; border-radius:8px; padding:3px 10px; font-size:11px; font-weight:700; cursor:pointer;">✖ Cancel</button>
         </div>
 
         <!-- Download Complete Actions -->
@@ -2542,23 +2541,15 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
 
 <!-- Smart Clipboard sheet disabled in favor of sleek inline UI -->
 
-<!-- Bottom Navigation Bar (Mobile App Style - 5 Tabs) -->
+<!-- Bottom Navigation Bar (Clean 3-Tab Professional Mobile App) -->
 <nav class="m-bottom-nav">
   <button class="m-nav-item active" id="navDl" type="button">
     <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
     <span>Downloader</span>
   </button>
-  <button class="m-nav-item" id="navBrowser" type="button">
-    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1 4-10z"/></svg>
-    <span>Browser</span>
-  </button>
   <button class="m-nav-item" id="navLib" type="button">
     <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
     <span>My Files</span>
-  </button>
-  <button class="m-nav-item" id="navStatus" type="button">
-    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M16 8l-8 8"/><path d="M8 8l8 8"/></svg>
-    <span style="color:#25d366; font-weight:800;">Status</span>
   </button>
   <button class="m-nav-item" id="navAudio" type="button">
     <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
@@ -3016,7 +3007,11 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
       if (navAudio) navAudio.classList.add('active');
       if (viewAudio) viewAudio.style.display = 'block';
       if (deskTabAudio) deskTabAudio.classList.add('active');
-      loadAudioStudio();
+      if (typeof loadLibrary === 'function') {
+        Promise.resolve(loadLibrary()).then(() => loadAudioStudio()).catch(() => loadAudioStudio());
+      } else {
+        loadAudioStudio();
+      }
     } else if (tab === 'install') {
       if (navInstall) navInstall.classList.add('active');
       if (deskTabApps) deskTabApps.classList.add('active');
@@ -5032,6 +5027,18 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
       };
 
       window.Android.downloadWithNativeEngine(url, quality, isAudio);
+      const cancelBtn = document.getElementById('mCancelDlBtn');
+      if (cancelBtn) {
+        cancelBtn.onclick = () => {
+          if (window.Android && typeof window.Android.cancelNativeDownload === 'function') {
+            window.Android.cancelNativeDownload();
+          }
+          mStartDlBtn.disabled = false;
+          mStartDlBtn.innerHTML = `<span>⚡ Start Download</span>`;
+          mProgCard.classList.remove('show');
+          showToast("Download cancelled.");
+        };
+      }
     } else {
       // 2B. Browser Standalone Mode (Fallback when neither PC backend nor Android APK is active)
       document.getElementById('mProgStatus').textContent = "⚡ Standalone Engine: Resolving Video…";
@@ -5496,9 +5503,17 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
     if (mTurntableArtist) mTurntableArtist.textContent = `⚡ HQ 320kbps • ${track.sizeFormatted || 'Audio'}`;
 
     const playSrc = track.stream_url || (track.path ? `file://${track.path}` : '');
-    if (playSrc) {
+    if (window.Android && typeof window.Android.openFileInSystemPlayer === 'function' && !track.stream_url) {
+      window.Android.openFileInSystemPlayer(track.name);
+      showToast("🎵 Opening in Android Audio Player...");
+    } else if (playSrc) {
       audioElem.src = playSrc;
-      audioElem.play().catch(e => console.warn("Audio play:", e));
+      audioElem.play().catch(e => {
+        console.warn("Audio play:", e);
+        if (window.Android && typeof window.Android.openFileInSystemPlayer === 'function') {
+          window.Android.openFileInSystemPlayer(track.name);
+        }
+      });
       setTurntableState(true);
     }
 
