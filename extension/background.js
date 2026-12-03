@@ -1,4 +1,4 @@
-const API_BASE = "http://127.0.0.1:8000";
+﻿const API_BASE = "http://127.0.0.1:8000";
 
 let activeDownload = null;
 let pollTimer = null;
@@ -728,24 +728,74 @@ async function getStandaloneVideoInfo(url) {
     }
   } catch (e) {}
 
-  // 6. YouTube or generic fallback
-  const isYt = /youtu(\.be|be\.com)/i.test(url);
+  // 6. YouTube via Cobalt API (free, no-login needed) — standalone backend fallback
+  const isYt = /(youtu\.be|youtube\.com\/(watch|shorts|embed))/i.test(url);
+  if (isYt) {
+    const cobaltInstances = [
+      "https://rue-cobalt.xenon.zone/",
+      "https://api.cobalt.liubquanti.click/"
+    ];
+    for (const inst of cobaltInstances) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
+        const cobaltRes = await fetch(inst, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ url: url, videoQuality: "1080", filenameStyle: "basic", downloadMode: "auto" }),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (cobaltRes.ok) {
+          const cobaltJson = await cobaltRes.json();
+          const streamUrl = cobaltJson.url || (cobaltJson.urls && cobaltJson.urls[0]);
+          if (streamUrl && cobaltJson.status !== "error") {
+            const videoTitle = cobaltJson.filename
+              ? cobaltJson.filename.replace(/\.(mp4|webm|mkv)$/i, "").replace(/_/g, " ")
+              : "YouTube Video";
+            return {
+              ok: true,
+              data: {
+                title: videoTitle,
+                thumbnail: getThumbnailForUrl(url),
+                duration: 0,
+                platform: "YouTube",
+                engine: "cobalt",
+                directStream: streamUrl,
+                qualities: [
+                  { height: 1080, label: "Auto-HD Quality", size: "Direct MP4", url: streamUrl }
+                ]
+              }
+            };
+          }
+        }
+      } catch (e) {
+        console.warn("Cobalt instance error (" + inst + "):", e);
+      }
+    }
+
+    // YouTube standalone final fallback: helpful error message
+    return {
+      ok: false,
+      error: "YouTube download requires the ZDownloader backend. Please run OneClick_Setup.bat to start the backend, then try again."
+    };
+  }
+
+  // 7. Generic fallback for non-YouTube URLs
   return {
     ok: true,
     data: {
-      title: isYt ? "YouTube Video" : "Online Video",
-      thumbnail: getThumbnailForUrl(url),
+      title: "Online Video",
+      thumbnail: "",
       duration: 0,
-      platform: isYt ? "YouTube" : "Video",
+      platform: "Video",
       engine: "standalone",
       qualities: [
-        { height: 1080, label: "Auto-HD Quality", size: "MP4 Video", url: url },
-        { height: 720, label: "720p HD", size: "MP4 Video", url: url }
+        { height: 720, label: "Auto Quality", size: "Direct Link", url: url }
       ]
     }
   };
 }
-
 // ✅ FIX: thumbnail and turbo parameters in function signature
 async function startDownload(url, quality = "best", audioOnly = false, title = "Video", startTime = null, endTime = null, thumbnail = "", turbo = true) {
   if (pollTimer) {

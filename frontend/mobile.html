@@ -4971,8 +4971,69 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
           mProgCard.classList.remove('show');
         }
       }
+    } else if (window.Android && typeof window.Android.downloadWithNativeEngine === 'function') {
+      // 2A. Native Android Built-in yt-dlp + FFmpeg Engine (100% Free, Zero API Keys, Offline/On-Device)
+      document.getElementById('mProgStatus').textContent = "📱 Native Engine: Starting yt-dlp…";
+      document.getElementById('mProgPct').textContent = "12%";
+      document.getElementById('mProgFill').style.width = "12%";
+      document.getElementById('mProgSpeed').textContent = "⚡ Built-in Engine";
+      document.getElementById('mProgEta').textContent = "";
+
+      window.onNativeEngineProgress = function(pct, etaSec, statusMsg) {
+        if (typeof pct === 'number' && pct >= 0) {
+          const r = Math.min(99, Math.max(0, Math.round(pct)));
+          document.getElementById('mProgPct').textContent = r + "%";
+          document.getElementById('mProgFill').style.width = r + "%";
+        }
+        if (statusMsg) {
+          document.getElementById('mProgStatus').textContent = "📱 " + statusMsg;
+        }
+        if (typeof etaSec === 'number' && etaSec >= 0) {
+          document.getElementById('mProgEta').textContent = "⏳ " + etaSec + "s";
+        }
+      };
+
+      window.onNativeEngineDone = function(filename) {
+        document.getElementById('mProgStatus').textContent = "✅ Saved to Phone Downloads!";
+        document.getElementById('mProgPct').textContent = "100%";
+        document.getElementById('mProgFill').style.width = "100%";
+        document.getElementById('mProgEta').textContent = "";
+        mStartDlBtn.disabled = false;
+        mStartDlBtn.innerHTML = `<span>⚡ Start Download</span>`;
+
+        const cleanTitle = filename || "Video";
+        document.getElementById('mDoneTitle').textContent = cleanTitle;
+        mDoneBox.classList.add('show');
+
+        const playBtn = document.getElementById('mPlayPhoneBtn');
+        if (playBtn) {
+          playBtn.onclick = () => {
+            if (window.Android && typeof window.Android.openFileInSystemPlayer === 'function') {
+              window.Android.openFileInSystemPlayer(cleanTitle);
+            }
+          };
+        }
+        const saveBtn = document.getElementById('mSavePhoneBtn');
+        if (saveBtn) {
+          saveBtn.onclick = (e) => {
+            e.preventDefault();
+            showToast("✅ Already saved in Phone Downloads: " + cleanTitle);
+          };
+        }
+        showToast("🎉 Saved: " + cleanTitle);
+        if (typeof loadLibrary === 'function') loadLibrary();
+      };
+
+      window.onNativeEngineError = function(errMsg) {
+        showToast("⚠️ " + (errMsg || "Download failed"));
+        mStartDlBtn.disabled = false;
+        mStartDlBtn.innerHTML = `<span>⚡ Start Download</span>`;
+        mProgCard.classList.remove('show');
+      };
+
+      window.Android.downloadWithNativeEngine(url, quality, isAudio);
     } else {
-      // 2. Standalone Mode (Laptop-Free — 100% Mobile Direct)
+      // 2B. Browser Standalone Mode (Fallback when neither PC backend nor Android APK is active)
       document.getElementById('mProgStatus').textContent = "⚡ Standalone Engine: Resolving Video…";
       document.getElementById('mProgPct').textContent = "35%";
       document.getElementById('mProgFill').style.width = "35%";
