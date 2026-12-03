@@ -4948,6 +4948,10 @@ if (localStorage.getItem('zdown_build') !== BUILD_VERSION) {
         activeJobId = data.job_id;
         startPolling(activeJobId, apiPrefix);
       } catch (err) {
+        if (window.Android && typeof window.Android.downloadWithNativeEngine === 'function') {
+          window.Android.downloadWithNativeEngine(url, quality, isAudio);
+          return;
+        }
         console.warn("PC Engine error, falling back to Standalone:", err);
         document.getElementById('mProgStatus').textContent = "⚠️ Laptop unreachable. Switching to Standalone Engine…";
         try {

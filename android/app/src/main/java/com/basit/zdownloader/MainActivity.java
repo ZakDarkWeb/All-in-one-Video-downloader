@@ -71,6 +71,12 @@ import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
 import kotlin.Unit;
 import kotlin.jvm.functions.Function3;
+import okhttp3.OkHttpClient;
+import org.schabi.newpipe.extractor.MediaFormat;
+import org.schabi.newpipe.extractor.NewPipe;
+import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.StreamInfo;
+import org.schabi.newpipe.extractor.stream.VideoStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -686,8 +692,25 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void ensureNewPipeInitialized() {
+        try {
+            if (NewPipe.getDownloader() == null) {
+                NewPipe.init(DownloaderImpl.getInstance());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private String sanitizeJsString(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\"", "\\\"")
+                .replace("\r", " ")
+                .replace("\n", " ");
+    }
+
     private void notifyWebProgress(final float pct, final long etaSeconds, final String statusMsg) {
-        final String safeMsg = (statusMsg != null ? statusMsg : "").replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+        final String safeMsg = sanitizeJsString(statusMsg);
         mainHandler.post(() -> {
             if (webView != null) {
                 String js = String.format(Locale.US,
@@ -699,7 +722,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void notifyWebDone(final String filename) {
-        final String safeName = (filename != null ? filename : "video.mp4").replace("\\", "\\\\").replace("'", "\\'");
+        final String safeName = sanitizeJsString(filename != null ? filename : "video.mp4");
         mainHandler.post(() -> {
             if (webView != null) {
                 webView.evaluateJavascript("if(window.onNativeEngineDone) window.onNativeEngineDone('" + safeName + "');", null);
@@ -708,7 +731,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void notifyWebError(final String errMsg) {
-        final String safeErr = (errMsg != null ? errMsg : "Download failed").replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+        final String safeErr = sanitizeJsString(errMsg != null ? errMsg : "Download failed");
         mainHandler.post(() -> {
             if (webView != null) {
                 webView.evaluateJavascript("if(window.onNativeEngineError) window.onNativeEngineError('" + safeErr + "');", null);
@@ -778,6 +801,158 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean downloadUrlToFile(String fileUrl, File outFile, float startPct, float endPct, String label) {
+        try {
+            OkHttpClient client = DownloaderImpl.getInstance().getClient();
+            okhttp3.Request req = new okhttp3.Request.Builder()
+                    .url(fileUrl)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                    .build();
+            try (okhttp3.Response resp = client.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return false;
+                long total = resp.body().contentLength();
+                long received = 0;
+                long lastNotify = 0;
+                try (InputStream in = resp.body().byteStream();
+                     OutputStream out = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[32768];
+                    int len;
+                    while ((len = in.read(buf)) > 0) {
+                        if (nativeCancelled) return false;
+                        out.write(buf, 0, len);
+                        received += len;
+                        long now = System.currentTimeMillis();
+                        if (now - lastNotify > 220) {
+                            lastNotify = now;
+                            float pct = total > 0 ? Math.min(endPct, startPct + (received * (endPct - startPct) / total)) : (startPct + endPct) / 2f;
+                            notifyWebProgress(pct, -1, label);
+                        }
+                    }
+                }
+                return outFile.exists() && outFile.length() > 4096;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean tryYouTubeNewPipeDownload(final String url, final String quality, final boolean audioOnly, final File workDir) {
+        try {
+            ensureNewPipeInitialized();
+            notifyWebProgress(20f, -1, "Resolving YouTube streams...");
+            StreamInfo info = StreamInfo.getInfo(url);
+            if (nativeCancelled) return false;
+
+            String rawTitle = info.getName() != null ? info.getName().replaceAll("[^a-zA-Z0-9._ -]", "_").trim() : "YouTube_Video";
+            rawTitle = rawTitle.replaceAll("\\s+", "_");
+            if (rawTitle.length() > 60) rawTitle = rawTitle.substring(0, 60);
+            if (rawTitle.isEmpty()) rawTitle = "YouTube_" + System.currentTimeMillis();
+
+            List<AudioStream> audioStreams = info.getAudioStreams();
+            AudioStream bestAudio = null;
+            if (audioStreams != null) {
+                for (AudioStream a : audioStreams) {
+                    if (a.getContent() == null || a.getContent().isEmpty()) continue;
+                    if (bestAudio == null) bestAudio = a;
+                    if (a.getFormat() == MediaFormat.M4A && (bestAudio.getFormat() != MediaFormat.M4A || a.getAverageBitrate() > bestAudio.getAverageBitrate())) {
+                        bestAudio = a;
+                    }
+                }
+            }
+
+            if (audioOnly) {
+                if (bestAudio == null) return false;
+                String aExt = bestAudio.getFormat() == MediaFormat.M4A ? ".m4a" : ".webm";
+                File rawAudio = new File(workDir, rawTitle + "_raw" + aExt);
+                notifyWebProgress(28f, -1, "Downloading YouTube Audio...");
+                if (!downloadUrlToFile(bestAudio.getContent(), rawAudio, 28f, 88f, "Downloading YouTube Audio...")) {
+                    return false;
+                }
+                File mp3Out = new File(workDir, rawTitle + ".mp3");
+                try {
+                    notifyWebProgress(90f, -1, "Converting to MP3...");
+                    ensureNativeEngineInitialized();
+                    FFmpeg.getInstance().execute(new String[]{"-y", "-i", rawAudio.getAbsolutePath(), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", mp3Out.getAbsolutePath()});
+                    if (mp3Out.exists() && mp3Out.length() > 4096) {
+                        rawAudio.delete();
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+                // Fallback: keep M4A if MP3 conversion fails
+                File cleanM4a = new File(workDir, rawTitle + aExt);
+                return rawAudio.renameTo(cleanM4a) && cleanM4a.exists();
+            }
+
+            // Video mode: check if 720p muxed MP4 is available when quality is 720, or use best videoOnly + audio
+            VideoStream bestMuxed = null;
+            List<VideoStream> muxedList = info.getVideoStreams();
+            if (muxedList != null) {
+                for (VideoStream v : muxedList) {
+                    if (v.getContent() == null || v.getContent().isEmpty() || v.getFormat() != MediaFormat.MPEG_4) continue;
+                    if (bestMuxed == null || v.getHeight() > bestMuxed.getHeight()) {
+                        bestMuxed = v;
+                    }
+                }
+            }
+
+            if ("720".equals(quality) && bestMuxed != null && bestMuxed.getHeight() >= 720) {
+                File outMp4 = new File(workDir, rawTitle + ".mp4");
+                notifyWebProgress(28f, -1, "Downloading YouTube 720p HD...");
+                return downloadUrlToFile(bestMuxed.getContent(), outMp4, 28f, 97f, "Downloading YouTube 720p HD...");
+            }
+
+            // Try 1080p / best VideoOnly + Audio merge via FFmpeg
+            VideoStream bestVideoOnly = null;
+            List<VideoStream> videoOnlyList = info.getVideoOnlyStreams();
+            int targetH = "720".equals(quality) ? 720 : 1080;
+            if (videoOnlyList != null) {
+                for (VideoStream v : videoOnlyList) {
+                    if (v.getContent() == null || v.getContent().isEmpty() || v.getFormat() != MediaFormat.MPEG_4) continue;
+                    if (v.getHeight() <= targetH) {
+                        if (bestVideoOnly == null || v.getHeight() > bestVideoOnly.getHeight()) {
+                            bestVideoOnly = v;
+                        }
+                    }
+                }
+            }
+
+            if (bestVideoOnly != null && bestAudio != null && (bestMuxed == null || bestVideoOnly.getHeight() > bestMuxed.getHeight())) {
+                File vidPart = new File(workDir, rawTitle + "_v.mp4");
+                File audPart = new File(workDir, rawTitle + "_a" + (bestAudio.getFormat() == MediaFormat.M4A ? ".m4a" : ".webm"));
+                File merged = new File(workDir, rawTitle + ".mp4");
+
+                notifyWebProgress(25f, -1, "Downloading YouTube " + bestVideoOnly.getHeight() + "p Video...");
+                if (downloadUrlToFile(bestVideoOnly.getContent(), vidPart, 25f, 75f, "Downloading YouTube " + bestVideoOnly.getHeight() + "p...")) {
+                    notifyWebProgress(76f, -1, "Downloading Audio track...");
+                    if (downloadUrlToFile(bestAudio.getContent(), audPart, 76f, 90f, "Downloading Audio track...")) {
+                        try {
+                            notifyWebProgress(92f, -1, "Merging HD Video & Audio...");
+                            ensureNativeEngineInitialized();
+                            FFmpeg.getInstance().execute(new String[]{"-y", "-i", vidPart.getAbsolutePath(), "-i", audPart.getAbsolutePath(), "-c", "copy", merged.getAbsolutePath()});
+                            if (merged.exists() && merged.length() > 4096) {
+                                vidPart.delete();
+                                audPart.delete();
+                                return true;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                vidPart.delete();
+                audPart.delete();
+            }
+
+            // Fallback to muxed MP4 if available (instant 1-file download)
+            if (bestMuxed != null) {
+                File outMp4 = new File(workDir, rawTitle + ".mp4");
+                notifyWebProgress(28f, -1, "Downloading YouTube " + bestMuxed.getHeight() + "p...");
+                return downloadUrlToFile(bestMuxed.getContent(), outMp4, 28f, 97f, "Downloading YouTube " + bestMuxed.getHeight() + "p...");
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void runNativeYtDlpDownload(final String url, final String quality, final boolean audioOnly) {
         nativeCancelled = false;
         nativeEngineExecutor.execute(() -> {
@@ -787,8 +962,11 @@ public class MainActivity extends AppCompatActivity {
                 if (!workDir.exists()) workDir.mkdirs();
 
                 String trimmedUrl = url.trim();
+                String low = trimmedUrl.toLowerCase();
                 boolean fastDone = false;
-                if (trimmedUrl.toLowerCase().contains("tiktok.com")) {
+                if (low.contains("youtube.com") || low.contains("youtu.be")) {
+                    fastDone = tryYouTubeNewPipeDownload(trimmedUrl, quality, audioOnly, workDir);
+                } else if (low.contains("tiktok.com")) {
                     fastDone = tryTikTokFastDownload(trimmedUrl, audioOnly, workDir);
                 }
 
@@ -811,7 +989,7 @@ public class MainActivity extends AppCompatActivity {
                     request.addOption("--retries", "3");
                     request.addOption("--fragment-retries", "3");
                     request.addOption("--concurrent-fragments", "4");
-                    request.addOption("--extractor-args", "youtube:player_client=default,mweb");
+                    request.addOption("--extractor-args", "youtube:player_client=android_vr,android");
                     request.addOption("-o", workDir.getAbsolutePath() + "/%(title).80s.%(ext)s");
 
                     if (audioOnly) {
