@@ -1,3 +1,7 @@
+/*
+ * ZDownloader PRO — Crafted by Basit
+ * © Basit. All rights reserved.
+ */
 package com.basit.zdownloader;
 
 import android.Manifest;
@@ -113,6 +117,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        android.util.Log.i("ZDownloader", "ZDownloader PRO — Crafted by " + getString(R.string.app_author));
 
         rootFrameLayout = new FrameLayout(this);
         rootFrameLayout.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

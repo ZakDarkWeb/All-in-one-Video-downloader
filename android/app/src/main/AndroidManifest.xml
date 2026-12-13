@@ -17,6 +17,10 @@
         android:theme="@style/Theme.ZDownloader"
         android:usesCleartextTraffic="true">
 
+        <!-- ZDownloader PRO — Crafted by Basit · © Basit -->
+        <meta-data android:name="com.basit.zdownloader.AUTHOR" android:value="@string/app_author" />
+        <meta-data android:name="com.basit.zdownloader.COPYRIGHT" android:value="@string/app_copyright" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

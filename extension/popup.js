@@ -1,3 +1,16 @@
+/*! ZDownloader PRO — Crafted by Basit · © Basit · All rights reserved */
+(function () {
+  try {
+    var g = (typeof globalThis !== 'undefined') ? globalThis : self;
+    if (g.__ZD_AUTHOR__) return;
+    Object.defineProperty(g, '__ZD_AUTHOR__', { value: 'Basit', writable: false, configurable: false });
+    var logo = '';
+    try { logo = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL) ? chrome.runtime.getURL('icons/icon128.png') : new URL('icons/icon128.png', location.href).href; } catch (e) {}
+    if (logo) console.log('%c ', 'padding:32px 32px;background:url(' + logo + ') center/64px 64px no-repeat;');
+    console.log('%cZDownloader PRO%c\n⚡ Crafted by Basit', 'font:900 20px Inter,Arial,sans-serif;color:#00e5ff', 'font:700 13px Inter,Arial,sans-serif;color:#a855f7');
+  } catch (e) {}
+})();
+
 const API_BASE = "http://127.0.0.1:8000";
 
 const $ = id => document.getElementById(id);

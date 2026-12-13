@@ -1,3 +1,4 @@
+/*! ZDownloader PRO — Crafted by Basit · © Basit · All rights reserved */
 // ZDownloader PRO by Zak — In-Page Smart Floating Card v4.0
 // Features: Compact Glass Pill, Expandable Luxury Card, Real-time Progress, Multi-Platform Hover Detection
 
