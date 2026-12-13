@@ -868,8 +868,9 @@ def base_options(url):
         "playlist_items": "1",
 
         # High-speed parallel fragments & buffer
-        "concurrent_fragment_downloads": 8,
-        "buffersize": 1048576,        # 1MB buffer
+        "concurrent_fragment_downloads": 10,
+        "buffersize": 4194304,        # 4MB buffer
+        "http_chunk_size": 10485760,  # 10MB chunk avoids YouTube CDN player streaming throttle
 
         # Speed and retry settings
         "retries": 10,
@@ -878,14 +879,11 @@ def base_options(url):
         "file_access_retries": 3,
         "socket_timeout": 30,
 
-        # IPv4 helps with some SSL/ISP problems
-        "source_address": "0.0.0.0",
-
-        # YouTube webpage SSL retries ko skip karta hai aur high-speed client spoof karta hai
+        # YouTube client: 'default' → TVHTML5/TV Samsung client jo SABR streaming
+        # bypass karta hai aur yt-dlp-ejs + deno ke zariye full broadband speed deta hai.
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "web"],
-                "player_skip": ["webpage", "configs"]
+                "player_client": ["default"],
             }
         },
 
@@ -1001,7 +999,7 @@ def auto_update_engines():
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet",
-             "--break-system-packages", "yt-dlp", "gallery-dl"],
+             "--break-system-packages", "yt-dlp", "yt-dlp-ejs", "gallery-dl"],
             capture_output=True, text=True, timeout=300
         )
     except Exception:
@@ -1772,7 +1770,9 @@ def download_worker(job_id, url, quality, audio_only, start_time=None, end_time=
     # In dono platforms par native downloader hi use hoga.
     is_meta = any(m in url.lower() for m in ["facebook.com", "fb.watch", "fb.me", "instagram.com"])
     aria2_path = find_aria2c()
-    use_aria2 = bool(aria2_path and (turbo or not is_yt) and not is_meta)
+    # Note: aria2c is disabled for YouTube & Meta because their CDNs drop multi-split connections
+    # causing exit code 19 and aggressive speed throttling. Native yt-dlp delivers maximum speed.
+    use_aria2 = bool(aria2_path and turbo and not is_yt and not is_meta)
 
     if use_aria2:
         options["external_downloader"] = "aria2c"
@@ -2423,12 +2423,16 @@ def get_downloaded_file(job_id: str):
         )
 
     fname = job.get("filename") or file_path.name
-    safe_ascii = re.sub(r'[^\w\.-]', '_', fname)
-    quoted = quote(fname)
+    # Strict ASCII-only fallback for Content-Disposition (Latin-1 safe for Urdu/Hindi/Japanese/Emojis)
+    safe_ascii = re.sub(r'[^a-zA-Z0-9_\.-]', '_', fname)
+    if not safe_ascii.strip('_.') or safe_ascii.startswith('.'):
+        ext = file_path.suffix or '.mp4'
+        safe_ascii = f"video_{job_id}{ext}"
+    quoted = quote(fname, safe='')
     media_type = "video/mp4" if fname.lower().endswith(".mp4") else ("audio/mpeg" if fname.lower().endswith(".mp3") else "application/octet-stream")
     return FileResponse(
         path=str(file_path),
-        filename=fname,
+        filename=safe_ascii,
         headers={"Content-Disposition": f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{quoted}'},
         media_type=media_type
     )
@@ -2587,12 +2591,15 @@ def download_by_filename(filename: str):
         if not file_path.exists() or not file_path.is_file():
             raise HTTPException(status_code=404, detail="File nahi mili.")
             
-    safe_ascii = re.sub(r'[^\w\.-]', '_', clean_name)
-    quoted = quote(clean_name)
+    safe_ascii = re.sub(r'[^a-zA-Z0-9_\.-]', '_', clean_name)
+    if not safe_ascii.strip('_.') or safe_ascii.startswith('.'):
+        ext = file_path.suffix or '.mp4'
+        safe_ascii = f"video{ext}"
+    quoted = quote(clean_name, safe='')
     media_type = "video/mp4" if clean_name.lower().endswith(".mp4") else ("audio/mpeg" if clean_name.lower().endswith(".mp3") else "application/octet-stream")
     return FileResponse(
         path=str(file_path),
-        filename=clean_name,
+        filename=safe_ascii,
         headers={"Content-Disposition": f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{quoted}'},
         media_type=media_type
     )
@@ -2642,10 +2649,11 @@ def stream_file(filename: str):
     elif ext in [".webm", ".mkv"]:
         media_type = f"video/{ext.replace('.', '')}"
         
+    safe_ascii = re.sub(r'[^a-zA-Z0-9_\.-]', '_', clean_name)
     return FileResponse(
         path=str(file_path),
         media_type=media_type,
-        filename=clean_name
+        filename=safe_ascii
     )
 
 

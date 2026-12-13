@@ -51,6 +51,8 @@ import androidx.core.content.FileProvider;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
@@ -58,8 +60,23 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import android.content.ContentValues;
+import android.provider.MediaStore;
+import com.yausername.ffmpeg.FFmpeg;
+import com.yausername.youtubedl_android.YoutubeDL;
+import com.yausername.youtubedl_android.YoutubeDLRequest;
+import kotlin.Unit;
+import kotlin.jvm.functions.Function3;
+import okhttp3.OkHttpClient;
+import org.schabi.newpipe.extractor.MediaFormat;
+import org.schabi.newpipe.extractor.NewPipe;
+import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.StreamInfo;
+import org.schabi.newpipe.extractor.stream.VideoStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -84,6 +101,15 @@ public class MainActivity extends AppCompatActivity {
     private String lastMiniBrowserHost = "";
     private Runnable autoDownloadRunnable = null;
 
+    // ── Native Embedded yt-dlp + FFmpeg Engine ──
+    private final ExecutorService nativeEngineExecutor = Executors.newCachedThreadPool();
+    private final Object initLock = new Object();
+    private volatile boolean nativeYtDlpReady = false;
+    private volatile boolean nativeUpdateAttempted = false;
+    private volatile String nativeInitError = null;
+    private volatile String activeNativeProcessId = null;
+    private volatile boolean nativeCancelled = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -104,9 +130,38 @@ public class MainActivity extends AppCompatActivity {
         checkRuntimePermissions();
         handleIntent(getIntent());
         registerDownloadCompleteReceiver();
+        initNativeYtDlp();
 
         // Load local bundled web app from assets
         webView.loadUrl("file:///android_asset/index.html");
+    }
+
+    private void ensureNativeEngineInitialized() throws Exception {
+        synchronized (initLock) {
+            if (!nativeYtDlpReady) {
+                YoutubeDL.getInstance().init(getApplicationContext());
+                FFmpeg.getInstance().init(getApplicationContext());
+                nativeYtDlpReady = true;
+                nativeInitError = null;
+            }
+        }
+    }
+
+    private void initNativeYtDlp() {
+        nativeEngineExecutor.execute(() -> {
+            try {
+                ensureNativeEngineInitialized();
+                if (!nativeUpdateAttempted) {
+                    nativeUpdateAttempted = true;
+                    try {
+                        YoutubeDL.getInstance().updateYoutubeDL(getApplicationContext(), YoutubeDL.UpdateChannel._STABLE);
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable t) {
+                nativeYtDlpReady = false;
+                nativeInitError = t.getMessage() != null ? t.getMessage() : "Init failed";
+            }
+        });
     }
 
     private void checkRuntimePermissions() {
@@ -638,8 +693,527 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void ensureNewPipeInitialized() {
+        try {
+            if (NewPipe.getDownloader() == null) {
+                NewPipe.init(DownloaderImpl.getInstance());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private String sanitizeJsString(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\"", "\\\"")
+                .replace("\r", " ")
+                .replace("\n", " ");
+    }
+
+    private void notifyWebProgress(final float pct, final long etaSeconds, final String statusMsg) {
+        final String safeMsg = sanitizeJsString(statusMsg);
+        mainHandler.post(() -> {
+            if (webView != null) {
+                String js = String.format(Locale.US,
+                        "if(window.onNativeEngineProgress) window.onNativeEngineProgress(%.1f, %d, '%s');",
+                        pct, etaSeconds, safeMsg);
+                webView.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    private void notifyWebDone(final String filename) {
+        final String safeName = sanitizeJsString(filename != null ? filename : "video.mp4");
+        mainHandler.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript("if(window.onNativeEngineDone) window.onNativeEngineDone('" + safeName + "');", null);
+            }
+        });
+    }
+
+    private void notifyWebError(final String errMsg) {
+        final String safeErr = sanitizeJsString(errMsg != null ? errMsg : "Download failed");
+        mainHandler.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript("if(window.onNativeEngineError) window.onNativeEngineError('" + safeErr + "');", null);
+            }
+        });
+    }
+
+    private boolean tryTikTokFastDownload(final String url, final boolean audioOnly, final File workDir) {
+        try {
+            notifyWebProgress(22f, -1, "Resolving TikTok HD stream...");
+            java.net.URL apiUrl = new java.net.URL("https://www.tikwm.com/api/?url=" + URLEncoder.encode(url, "UTF-8"));
+            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) apiUrl.openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
+            if (conn.getResponseCode() != 200) return false;
+
+            StringBuilder sb = new StringBuilder();
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(conn.getInputStream()))) {
+                String l;
+                while ((l = br.readLine()) != null) sb.append(l);
+            }
+            JSONObject root = new JSONObject(sb.toString());
+            if (root.optInt("code", -1) != 0) return false;
+            JSONObject data = root.optJSONObject("data");
+            if (data == null) return false;
+
+            String streamUrl = audioOnly ? data.optString("music", "") : data.optString("play", "");
+            if (streamUrl.isEmpty()) streamUrl = data.optString("wmplay", "");
+            if (streamUrl.isEmpty() || !streamUrl.startsWith("http")) return false;
+
+            String rawTitle = data.optString("title", "TikTok_Video").replaceAll("[^a-zA-Z0-9._-]", "_");
+            if (rawTitle.length() > 50) rawTitle = rawTitle.substring(0, 50);
+            if (rawTitle.isEmpty()) rawTitle = "TikTok_" + System.currentTimeMillis();
+            String ext = audioOnly ? ".mp3" : ".mp4";
+            File outFile = new File(workDir, rawTitle + ext);
+
+            notifyWebProgress(30f, -1, "Downloading TikTok " + (audioOnly ? "Audio..." : "HD Video..."));
+            java.net.HttpURLConnection dlConn = (java.net.HttpURLConnection) new java.net.URL(streamUrl).openConnection();
+            dlConn.setConnectTimeout(10000);
+            dlConn.setReadTimeout(15000);
+            dlConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36");
+            if (dlConn.getResponseCode() != 200) return false;
+
+            long total = dlConn.getContentLengthLong();
+            long downloadedBytes = 0;
+            long lastNotify = 0;
+            try (InputStream in = dlConn.getInputStream();
+                 OutputStream out = new FileOutputStream(outFile)) {
+                byte[] buf = new byte[32768];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    if (nativeCancelled) return false;
+                    out.write(buf, 0, len);
+                    downloadedBytes += len;
+                    long now = System.currentTimeMillis();
+                    if (now - lastNotify > 250) {
+                        lastNotify = now;
+                        float pct = total > 0 ? Math.min(97f, 30f + (downloadedBytes * 67f / total)) : 65f;
+                        notifyWebProgress(pct, -1, "Downloading TikTok...");
+                    }
+                }
+            }
+            return outFile.exists() && outFile.length() > 4096;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean downloadUrlToFile(String fileUrl, File outFile, float startPct, float endPct, String label) {
+        try {
+            OkHttpClient client = DownloaderImpl.getInstance().getClient();
+            okhttp3.Request req = new okhttp3.Request.Builder()
+                    .url(fileUrl)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                    .build();
+            try (okhttp3.Response resp = client.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return false;
+                long total = resp.body().contentLength();
+                long received = 0;
+                long lastNotify = 0;
+                try (InputStream in = resp.body().byteStream();
+                     OutputStream out = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[32768];
+                    int len;
+                    while ((len = in.read(buf)) > 0) {
+                        if (nativeCancelled) return false;
+                        out.write(buf, 0, len);
+                        received += len;
+                        long now = System.currentTimeMillis();
+                        if (now - lastNotify > 220) {
+                            lastNotify = now;
+                            float pct = total > 0 ? Math.min(endPct, startPct + (received * (endPct - startPct) / total)) : (startPct + endPct) / 2f;
+                            notifyWebProgress(pct, -1, label);
+                        }
+                    }
+                }
+                return outFile.exists() && outFile.length() > 4096;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean muxVideoAndAudioMp4(File videoFile, File audioFile, File outMp4) {
+        android.media.MediaMuxer muxer = null;
+        android.media.MediaExtractor videoExtractor = new android.media.MediaExtractor();
+        android.media.MediaExtractor audioExtractor = new android.media.MediaExtractor();
+        try {
+            videoExtractor.setDataSource(videoFile.getAbsolutePath());
+            audioExtractor.setDataSource(audioFile.getAbsolutePath());
+            muxer = new android.media.MediaMuxer(outMp4.getAbsolutePath(), android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+
+            int videoTrackIdx = -1;
+            for (int i = 0; i < videoExtractor.getTrackCount(); i++) {
+                android.media.MediaFormat fmt = videoExtractor.getTrackFormat(i);
+                String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    videoExtractor.selectTrack(i);
+                    videoTrackIdx = muxer.addTrack(fmt);
+                    break;
+                }
+            }
+            int audioTrackIdx = -1;
+            for (int i = 0; i < audioExtractor.getTrackCount(); i++) {
+                android.media.MediaFormat fmt = audioExtractor.getTrackFormat(i);
+                String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioExtractor.selectTrack(i);
+                    audioTrackIdx = muxer.addTrack(fmt);
+                    break;
+                }
+            }
+            if (videoTrackIdx < 0 || audioTrackIdx < 0) return false;
+
+            muxer.start();
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(1024 * 1024);
+            android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+
+            while (true) {
+                int size = videoExtractor.readSampleData(buf, 0);
+                if (size < 0) break;
+                info.offset = 0;
+                info.size = size;
+                info.presentationTimeUs = videoExtractor.getSampleTime();
+                info.flags = videoExtractor.getSampleFlags();
+                muxer.writeSampleData(videoTrackIdx, buf, info);
+                videoExtractor.advance();
+            }
+            while (true) {
+                int size = audioExtractor.readSampleData(buf, 0);
+                if (size < 0) break;
+                info.offset = 0;
+                info.size = size;
+                info.presentationTimeUs = audioExtractor.getSampleTime();
+                info.flags = audioExtractor.getSampleFlags();
+                muxer.writeSampleData(audioTrackIdx, buf, info);
+                audioExtractor.advance();
+            }
+            muxer.stop();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            try { videoExtractor.release(); } catch (Throwable ignored) {}
+            try { audioExtractor.release(); } catch (Throwable ignored) {}
+            try { if (muxer != null) muxer.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean tryYouTubeNewPipeDownload(final String url, final String quality, final boolean audioOnly, final File workDir) {
+        try {
+            ensureNewPipeInitialized();
+            notifyWebProgress(20f, -1, "Resolving YouTube streams...");
+            StreamInfo info = StreamInfo.getInfo(url);
+            if (nativeCancelled) return false;
+
+            String rawTitle = info.getName() != null ? info.getName().replaceAll("[^a-zA-Z0-9._ -]", "_").trim() : "YouTube_Video";
+            rawTitle = rawTitle.replaceAll("\\s+", "_");
+            if (rawTitle.length() > 60) rawTitle = rawTitle.substring(0, 60);
+            if (rawTitle.isEmpty()) rawTitle = "YouTube_" + System.currentTimeMillis();
+
+            List<AudioStream> audioStreams = info.getAudioStreams();
+            AudioStream bestAudio = null;
+            if (audioStreams != null) {
+                for (AudioStream a : audioStreams) {
+                    if (a.getContent() == null || a.getContent().isEmpty()) continue;
+                    if (bestAudio == null) bestAudio = a;
+                    if (a.getFormat() == MediaFormat.M4A && (bestAudio.getFormat() != MediaFormat.M4A || a.getAverageBitrate() > bestAudio.getAverageBitrate())) {
+                        bestAudio = a;
+                    }
+                }
+            }
+
+            if (audioOnly) {
+                if (bestAudio == null) return false;
+                String aExt = bestAudio.getFormat() == MediaFormat.M4A ? ".m4a" : ".webm";
+                File rawAudio = new File(workDir, rawTitle + "_raw" + aExt);
+                notifyWebProgress(28f, -1, "Downloading YouTube Audio...");
+                if (!downloadUrlToFile(bestAudio.getContent(), rawAudio, 28f, 88f, "Downloading YouTube Audio...")) {
+                    return false;
+                }
+                // Keep M4A (AAC audio plays natively on all Android players)
+                File cleanAudio = new File(workDir, rawTitle + aExt);
+                return rawAudio.renameTo(cleanAudio) && cleanAudio.exists();
+            }
+
+            // Video mode: check if 720p muxed MP4 is available when quality is 720, or use best videoOnly + audio
+            VideoStream bestMuxed = null;
+            List<VideoStream> muxedList = info.getVideoStreams();
+            if (muxedList != null) {
+                for (VideoStream v : muxedList) {
+                    if (v.getContent() == null || v.getContent().isEmpty() || v.getFormat() != MediaFormat.MPEG_4) continue;
+                    if (bestMuxed == null || v.getHeight() > bestMuxed.getHeight()) {
+                        bestMuxed = v;
+                    }
+                }
+            }
+
+            if ("720".equals(quality) && bestMuxed != null && bestMuxed.getHeight() >= 720) {
+                File outMp4 = new File(workDir, rawTitle + ".mp4");
+                notifyWebProgress(28f, -1, "Downloading YouTube 720p HD...");
+                return downloadUrlToFile(bestMuxed.getContent(), outMp4, 28f, 97f, "Downloading YouTube 720p HD...");
+            }
+
+            // Try 1080p / best VideoOnly + Audio merge via FFmpeg
+            VideoStream bestVideoOnly = null;
+            List<VideoStream> videoOnlyList = info.getVideoOnlyStreams();
+            int targetH = "720".equals(quality) ? 720 : 1080;
+            if (videoOnlyList != null) {
+                for (VideoStream v : videoOnlyList) {
+                    if (v.getContent() == null || v.getContent().isEmpty() || v.getFormat() != MediaFormat.MPEG_4) continue;
+                    if (v.getHeight() <= targetH) {
+                        if (bestVideoOnly == null || v.getHeight() > bestVideoOnly.getHeight()) {
+                            bestVideoOnly = v;
+                        }
+                    }
+                }
+            }
+
+            if (bestVideoOnly != null && bestAudio != null && (bestMuxed == null || bestVideoOnly.getHeight() > bestMuxed.getHeight())) {
+                File vidPart = new File(workDir, rawTitle + "_v.mp4");
+                File audPart = new File(workDir, rawTitle + "_a" + (bestAudio.getFormat() == MediaFormat.M4A ? ".m4a" : ".webm"));
+                File merged = new File(workDir, rawTitle + ".mp4");
+
+                notifyWebProgress(25f, -1, "Downloading YouTube " + bestVideoOnly.getHeight() + "p Video...");
+                if (downloadUrlToFile(bestVideoOnly.getContent(), vidPart, 25f, 75f, "Downloading YouTube " + bestVideoOnly.getHeight() + "p...")) {
+                    notifyWebProgress(76f, -1, "Downloading Audio track...");
+                    if (downloadUrlToFile(bestAudio.getContent(), audPart, 76f, 90f, "Downloading Audio track...")) {
+                        try {
+                            notifyWebProgress(92f, -1, "Merging HD Video & Audio...");
+                            if (muxVideoAndAudioMp4(vidPart, audPart, merged) && merged.exists() && merged.length() > 4096) {
+                                vidPart.delete();
+                                audPart.delete();
+                                return true;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                vidPart.delete();
+                audPart.delete();
+            }
+
+            // Fallback to muxed MP4 if available (instant 1-file download)
+            if (bestMuxed != null) {
+                File outMp4 = new File(workDir, rawTitle + ".mp4");
+                notifyWebProgress(28f, -1, "Downloading YouTube " + bestMuxed.getHeight() + "p...");
+                return downloadUrlToFile(bestMuxed.getContent(), outMp4, 28f, 97f, "Downloading YouTube " + bestMuxed.getHeight() + "p...");
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void runNativeYtDlpDownload(final String url, final String quality, final boolean audioOnly) {
+        nativeCancelled = false;
+        nativeEngineExecutor.execute(() -> {
+            File workDir = null;
+            try {
+                workDir = new File(getCacheDir(), "ydl_" + System.currentTimeMillis());
+                if (!workDir.exists()) workDir.mkdirs();
+
+                String trimmedUrl = url.trim();
+                String low = trimmedUrl.toLowerCase();
+                boolean fastDone = false;
+                if (low.contains("youtube.com") || low.contains("youtu.be")) {
+                    fastDone = tryYouTubeNewPipeDownload(trimmedUrl, quality, audioOnly, workDir);
+                } else if (low.contains("tiktok.com")) {
+                    fastDone = tryTikTokFastDownload(trimmedUrl, audioOnly, workDir);
+                }
+
+                if (!fastDone && !nativeCancelled) {
+                    if (!nativeYtDlpReady) {
+                        notifyWebProgress(15f, -1, "Starting built-in engine...");
+                        ensureNativeEngineInitialized();
+                    }
+
+                    notifyWebProgress(22f, -1, "Fetching video streams...");
+                    String processId = "zd_" + System.currentTimeMillis();
+                    activeNativeProcessId = processId;
+
+                    YoutubeDLRequest request = new YoutubeDLRequest(trimmedUrl);
+                    request.addOption("--no-playlist");
+                    request.addOption("--no-mtime");
+                    request.addOption("--restrict-filenames");
+                    request.addOption("--no-check-certificates");
+                    request.addOption("--socket-timeout", "15");
+                    request.addOption("--retries", "3");
+                    request.addOption("--fragment-retries", "3");
+                    request.addOption("--concurrent-fragments", "4");
+                    request.addOption("--extractor-args", "youtube:player_client=android_vr,android");
+                    request.addOption("-o", workDir.getAbsolutePath() + "/%(title).80s.%(ext)s");
+
+                    if (audioOnly) {
+                        request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best");
+                        request.addOption("-x");
+                        request.addOption("--audio-format", "mp3");
+                        request.addOption("--audio-quality", "0");
+                    } else if ("720".equals(quality)) {
+                        request.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best");
+                        request.addOption("--merge-output-format", "mp4");
+                    } else {
+                        request.addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best");
+                        request.addOption("--merge-output-format", "mp4");
+                    }
+
+                    final float[] lastPct = {22f};
+                    YoutubeDL.getInstance().execute(request, processId, new Function3<Float, Long, String, Unit>() {
+                        @Override
+                        public Unit invoke(Float progress, Long etaInSeconds, String line) {
+                            float pct;
+                            if (progress != null && progress >= 0f) {
+                                pct = Math.min(98f, Math.max(22f, progress));
+                                lastPct[0] = pct;
+                            } else {
+                                if (lastPct[0] < 42f) lastPct[0] += 1.5f;
+                                pct = lastPct[0];
+                            }
+                            String status = "Downloading...";
+                            if (line != null) {
+                                if (line.contains("[Merger]")) status = "Merging HD Video & Audio...";
+                                else if (line.contains("[ExtractAudio]")) status = "Converting to MP3...";
+                                else if (line.contains("Downloading webpage") || line.contains("API JSON")) status = "Extracting stream info...";
+                                else if (line.contains("[download]")) status = "Downloading...";
+                            }
+                            notifyWebProgress(pct, etaInSeconds != null ? etaInSeconds : -1L, status);
+                            return Unit.INSTANCE;
+                        }
+                    });
+                }
+
+                activeNativeProcessId = null;
+                if (nativeCancelled) {
+                    notifyWebError("Download cancelled.");
+                    return;
+                }
+
+                File downloaded = null;
+                File[] files = workDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.isFile() && f.length() > 1024 && !f.getName().endsWith(".part") && !f.getName().endsWith(".ytdl")) {
+                            if (downloaded == null || f.length() > downloaded.length()) {
+                                downloaded = f;
+                            }
+                        }
+                    }
+                }
+
+                if (downloaded == null || !downloaded.exists()) {
+                    throw new Exception("Video/Audio file download nahi ho saka.");
+                }
+
+                notifyWebProgress(99f, 0, "Saving to Phone Downloads...");
+                String lname = downloaded.getName().toLowerCase();
+                String mime = lname.endsWith(".mp3") ? "audio/mpeg"
+                        : lname.endsWith(".m4a") ? "audio/mp4"
+                        : lname.endsWith(".webm") ? "video/webm"
+                        : "video/mp4";
+                String savedName = saveTempFileToPublicDownloads(downloaded, mime);
+                notifyWebDone(savedName);
+            } catch (Throwable t) {
+                activeNativeProcessId = null;
+                if (nativeCancelled) {
+                    notifyWebError("Download cancelled.");
+                    return;
+                }
+                String msg = t.getMessage() != null ? t.getMessage() : "Native download failed";
+                if (msg.length() > 220) msg = msg.substring(0, 220);
+                notifyWebError(msg);
+            } finally {
+                if (workDir != null && workDir.exists()) {
+                    File[] leftovers = workDir.listFiles();
+                    if (leftovers != null) {
+                        for (File f : leftovers) f.delete();
+                    }
+                    workDir.delete();
+                }
+            }
+        });
+    }
+
+    private String saveTempFileToPublicDownloads(File srcFile, String mimeType) throws Exception {
+        String filename = srcFile.getName();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            Uri itemUri = getContentResolver().insert(collection, values);
+            if (itemUri == null) {
+                throw new Exception("MediaStore Downloads entry create nahi ho saki.");
+            }
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = getContentResolver().openOutputStream(itemUri)) {
+                if (out == null) throw new Exception("Output stream open nahi hui.");
+                byte[] buf = new byte[16384];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    out.write(buf, 0, len);
+                }
+            }
+            values.clear();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(itemUri, values, null, null);
+            return filename;
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            File dest = new File(dir, filename);
+            if (dest.exists()) {
+                String base = filename;
+                String ext = "";
+                int dot = filename.lastIndexOf('.');
+                if (dot > 0) {
+                    base = filename.substring(0, dot);
+                    ext = filename.substring(dot);
+                }
+                dest = new File(dir, base + "_" + System.currentTimeMillis() + ext);
+            }
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = new FileOutputStream(dest)) {
+                byte[] buf = new byte[16384];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    out.write(buf, 0, len);
+                }
+            }
+            MediaScannerConnection.scanFile(this, new String[]{dest.getAbsolutePath()}, new String[]{mimeType}, null);
+            return dest.getName();
+        }
+    }
+
     // ── JavaScript Interface Bridge for HTML5 Web App ──
     public class WebAppInterface {
+
+        @JavascriptInterface
+        public boolean isNativeYtDlpReady() {
+            return nativeYtDlpReady;
+        }
+
+        @JavascriptInterface
+        public void downloadWithNativeEngine(String url, String quality, boolean audioOnly) {
+            runNativeYtDlpDownload(url, quality, audioOnly);
+        }
+
+        @JavascriptInterface
+        public void cancelNativeDownload() {
+            nativeCancelled = true;
+            final String pid = activeNativeProcessId;
+            if (pid != null) {
+                try {
+                    YoutubeDL.getInstance().destroyProcessById(pid);
+                } catch (Exception ignored) {}
+                activeNativeProcessId = null;
+            }
+        }
 
         @JavascriptInterface
         public String getClipboardText() {
